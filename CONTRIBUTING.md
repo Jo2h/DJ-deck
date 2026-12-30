@@ -1,23 +1,41 @@
 # Contributing to DJ Deck
 
-Thanks for helping improve DJ Deck.
+Thanks for considering a contribution. DJ Deck aims to make DJ music-library workflows safer and more reliable.
 
-## Before opening a pull request
+## Ways to contribute
 
-- Search existing issues to avoid duplicates.
-- Explain the user problem and the proposed solution.
-- Keep changes focused and include tests for new behavior.
-- Never include copyrighted audio, private music collections, credentials, or personal paths in commits.
-- Do not add features that modify, move, rename, or delete user files without explicit opt-in and a preview.
+- Reproduce and report bugs with clear steps.
+- Improve documentation and cross-platform installation.
+- Add tests for supported metadata formats and edge cases.
+- Improve metadata quality checks without silently guessing values.
+- Propose playlist interoperability improvements backed by sample files that you have the right to share.
 
-## Development
+## Development setup
+
+Python 3.10+ is required.
 
 ```bash
+python -m venv .venv
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
+# macOS/Linux: source .venv/bin/activate
 python -m pip install -e ".[dev]"
 pytest
 ruff check .
 ```
 
-## Pull requests
+## Pull request expectations
 
-Describe what changed, why it is needed, how it was tested, and any known limitations. Small, reviewable pull requests are preferred.
+1. Explain the user problem and why the change is useful.
+2. Keep pull requests focused and reasonably small.
+3. Add or update tests for behavior changes.
+4. Document supported formats, limitations, and platform differences.
+5. Do not include copyrighted audio, private music collections, credentials, tokens, or personal file paths.
+6. Preserve read-only behavior unless a separately reviewed feature explicitly requests a safe, preview-first write operation.
+
+## Code and data safety
+
+The default scanner must not modify source audio files. Any future feature that changes a user's library must require explicit opt-in, show a preview, handle collisions safely, and provide a recovery strategy.
+
+## Reporting bugs
+
+Include your operating system, Python version, DJ Deck version or commit, command used, expected behavior, actual behavior, and a minimal reproduction. Remove private names and paths from logs before posting.
