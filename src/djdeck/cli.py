@@ -6,6 +6,7 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -63,26 +64,29 @@ def inspect_file(path: Path, root: Path) -> dict[str, str]:
             duration = float(audio.info.length)
             if duration >= 0:
                 row["duration_seconds"] = f"{duration:.2f}"
-        required = ("title", "artist")
-        missing = [name for name in required if not row[name]]
+        missing = [name for name in ("title", "artist") if not row[name]]
         row["missing_fields"] = ",".join(missing)
         row["status"] = "needs_review" if missing else "ok"
-    except (OSError, ValueError, TypeError, RuntimeError):
+    except Exception:
+        # A corrupt or unsupported file should not abort an entire library scan.
         row["status"] = "unreadable"
         row["missing_fields"] = "metadata"
     return row
 
 
 def scan_folder(folder: Path) -> list[dict[str, str]]:
-    """Return deterministic metadata rows for supported files beneath folder."""
+    """Return deterministic metadata rows for supported regular files beneath folder."""
     root = folder.expanduser().resolve()
     if not root.exists() or not root.is_dir():
         raise ValueError(f"Not a directory: {folder}")
     paths = (
         path for path in root.rglob("*")
-        if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS
+        if not path.is_symlink() and path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS
     )
-    return [inspect_file(path, root) for path in sorted(paths, key=lambda p: p.as_posix().casefold())]
+    return [
+        inspect_file(path, root)
+        for path in sorted(paths, key=lambda item: item.as_posix().casefold())
+    ]
 
 
 def find_duplicates(folder: Path, rows: list[dict[str, str]]) -> list[list[str]]:
@@ -90,8 +94,13 @@ def find_duplicates(folder: Path, rows: list[dict[str, str]]) -> list[list[str]]
     root = folder.expanduser().resolve()
     by_hash: dict[str, list[str]] = defaultdict(list)
     for row in rows:
-        path = root / Path(row["path"])
+        relative = Path(row["path"])
+        if relative.is_absolute() or ".." in relative.parts:
+            continue
+        path = root / relative
         try:
+            if path.is_symlink() or not path.is_file():
+                continue
             digest = hashlib.sha256()
             with path.open("rb") as handle:
                 for chunk in iter(lambda: handle.read(1024 * 1024), b""):
@@ -99,7 +108,18 @@ def find_duplicates(folder: Path, rows: list[dict[str, str]]) -> list[list[str]]
             by_hash[digest.hexdigest()].append(row["path"])
         except OSError:
             continue
-    return [sorted(paths) for paths in by_hash.values() if len(paths) > 1]
+    return sorted(
+        (sorted(paths) for paths in by_hash.values() if len(paths) > 1),
+        key=lambda group: group[0].casefold(),
+    )
+
+
+def _safe_output(destination: Path, source_files: set[Path]) -> Path:
+    """Reject an output path that resolves to one of the scanned source files."""
+    target = destination.expanduser().resolve()
+    if target in source_files:
+        raise ValueError(f"Refusing to overwrite a scanned audio file: {destination}")
+    return target
 
 
 def write_csv(rows: list[dict[str, str]], destination: Path) -> None:
@@ -113,23 +133,36 @@ def write_csv(rows: list[dict[str, str]], destination: Path) -> None:
 
 def write_json(rows: list[dict[str, str]], destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(json.dumps(rows, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    destination.write_text(
+        json.dumps(rows, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
 
 
 def write_m3u(rows: list[dict[str, str]], destination: Path, music_root: Path) -> None:
-    """Export a portable extended M3U playlist with paths relative to the playlist file."""
+    """Export an extended M3U playlist with paths relative to the playlist file."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     playlist_dir = destination.expanduser().resolve().parent
     root = music_root.expanduser().resolve()
     lines = ["#EXTM3U"]
     for row in rows:
-        source = (root / Path(row["path"])).resolve()
+        relative_source = Path(row["path"])
+        if relative_source.is_absolute() or ".." in relative_source.parts:
+            continue
+        source = (root / relative_source).resolve()
         try:
-            relative = Path(__import__("os").path.relpath(source, playlist_dir)).as_posix()
+            relative = Path(os.path.relpath(source, playlist_dir)).as_posix()
         except ValueError:
             relative = source.as_posix()
-        duration = int(float(row["duration_seconds"])) if row["duration_seconds"] else -1
-        label = " - ".join(part for part in (row["artist"], row["title"]) if part) or source.stem
+        duration_text = row.get("duration_seconds", "")
+        try:
+            duration = int(float(duration_text)) if duration_text else -1
+        except (TypeError, ValueError, OverflowError):
+            duration = -1
+        label = " - ".join(
+            part.replace("\r", " ").replace("\n", " ")
+            for part in (row.get("artist", ""), row.get("title", "")) if part
+        ) or source.stem
         lines.extend((f"#EXTINF:{duration},{label}", relative))
     destination.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -153,6 +186,13 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         rows = scan_folder(args.folder)
+        source_files = {
+            (args.folder.expanduser().resolve() / Path(row["path"])).resolve()
+            for row in rows
+        }
+        for output in (args.csv_path, args.json_path, args.m3u_path):
+            if output is not None:
+                _safe_output(output, source_files)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
