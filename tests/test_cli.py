@@ -34,6 +34,17 @@ def test_scan_finds_supported_files_and_is_deterministic(tmp_path: Path, monkeyp
     assert [row["path"] for row in rows] == ["A.FLAC", "b.mp3"]
 
 
+def test_scan_skips_symlinks(tmp_path: Path) -> None:
+    outside = tmp_path.parent / "outside-track.mp3"
+    outside.write_bytes(b"external")
+    link = tmp_path / "linked.mp3"
+    try:
+        link.symlink_to(outside)
+    except (OSError, NotImplementedError):
+        return
+    assert cli.scan_folder(tmp_path) == []
+
+
 def test_inspect_file_marks_unreadable(tmp_path: Path, monkeypatch) -> None:
     audio_file = tmp_path / "broken.mp3"
     audio_file.write_bytes(b"not really audio")
@@ -41,6 +52,11 @@ def test_inspect_file_marks_unreadable(tmp_path: Path, monkeypatch) -> None:
     row = cli.inspect_file(audio_file, tmp_path)
     assert row["status"] == "unreadable"
     assert row["path"] == "broken.mp3"
+
+
+def test_first_tag_ignores_empty_values() -> None:
+    assert cli._first({"title": ["  "], "TIT2": ["Fallback"]}, "title", "TIT2") == "Fallback"
+    assert cli._first({}, "title") == ""
 
 
 def test_duplicate_detection_groups_identical_files(tmp_path: Path) -> None:
@@ -86,16 +102,18 @@ def test_m3u_export(tmp_path: Path) -> None:
     assert "music/track.mp3" in text
 
 
-def test_m3u_export_sanitizes_newlines(tmp_path: Path) -> None:
+def test_m3u_export_sanitizes_newlines_and_invalid_duration(tmp_path: Path) -> None:
     music = tmp_path / "music"
     music.mkdir()
     (music / "track.mp3").write_bytes(b"x")
     playlist = tmp_path / "set.m3u8"
-    rows = [{"path": "track.mp3", "artist": "Artist\n#EXTINF:999,Evil", "title": "Track"}]
+    rows = [{"path": "track.mp3", "artist": "Artist\n#EXTINF:999,Evil", "title": "Track",
+             "duration_seconds": "not-a-number"}]
     cli.write_m3u(rows, playlist, music)
     text = playlist.read_text(encoding="utf-8")
     assert "Artist #EXTINF:999,Evil - Track" in text
     assert text.count("#EXTINF:") == 1
+    assert "#EXTINF:-1," in text
 
 
 def test_safe_output_refuses_source_file(tmp_path: Path) -> None:
@@ -108,3 +126,34 @@ def test_safe_output_refuses_source_file(tmp_path: Path) -> None:
     else:
         raise AssertionError("expected ValueError")
     assert source.read_bytes() == b"keep me"
+
+
+def test_main_exports_reports_and_prints_summary(tmp_path: Path, monkeypatch, capsys) -> None:
+    music = tmp_path / "music"
+    music.mkdir()
+    (music / "song.mp3").write_bytes(b"audio")
+    monkeypatch.setattr(cli, "MutagenFile", lambda *args, **kwargs: None)
+    csv_path = tmp_path / "out" / "library.csv"
+    json_path = tmp_path / "out" / "library.json"
+    result = cli.main(["scan", str(music), "--csv", str(csv_path), "--json", str(json_path)])
+    assert result == 0
+    assert csv_path.exists() and json_path.exists()
+    assert "Scanned 1 supported audio file(s)." in capsys.readouterr().out
+
+
+def test_main_returns_error_for_missing_directory(tmp_path: Path, capsys) -> None:
+    result = cli.main(["scan", str(tmp_path / "missing")])
+    assert result == 2
+    assert "Not a directory" in capsys.readouterr().err
+
+
+def test_main_refuses_output_that_would_overwrite_audio(tmp_path: Path, monkeypatch, capsys) -> None:
+    music = tmp_path / "music"
+    music.mkdir()
+    source = music / "song.mp3"
+    source.write_bytes(b"preserve this audio")
+    monkeypatch.setattr(cli, "MutagenFile", lambda *args, **kwargs: None)
+    result = cli.main(["scan", str(music), "--csv", str(source)])
+    assert result == 2
+    assert source.read_bytes() == b"preserve this audio"
+    assert "Refusing to overwrite" in capsys.readouterr().err
