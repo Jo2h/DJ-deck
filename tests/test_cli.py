@@ -52,6 +52,13 @@ def test_duplicate_detection_groups_identical_files(tmp_path: Path) -> None:
     assert cli.find_duplicates(tmp_path, rows) == [["first.mp3", "second.mp3"]]
 
 
+def test_duplicate_detection_ignores_path_traversal(tmp_path: Path) -> None:
+    outside = tmp_path.parent / "outside.mp3"
+    outside.write_bytes(b"private")
+    rows = [{"path": "../outside.mp3"}, {"path": "../outside-copy.mp3"}]
+    assert cli.find_duplicates(tmp_path, rows) == []
+
+
 def test_csv_export_has_header_and_utf8_bom(tmp_path: Path) -> None:
     destination = tmp_path / "reports" / "library.csv"
     cli.write_csv([], destination)
@@ -77,3 +84,27 @@ def test_m3u_export(tmp_path: Path) -> None:
     assert text.startswith("#EXTM3U\n")
     assert "#EXTINF:123,Artist - Track" in text
     assert "music/track.mp3" in text
+
+
+def test_m3u_export_sanitizes_newlines(tmp_path: Path) -> None:
+    music = tmp_path / "music"
+    music.mkdir()
+    (music / "track.mp3").write_bytes(b"x")
+    playlist = tmp_path / "set.m3u8"
+    rows = [{"path": "track.mp3", "artist": "Artist\n#EXTINF:999,Evil", "title": "Track"}]
+    cli.write_m3u(rows, playlist, music)
+    text = playlist.read_text(encoding="utf-8")
+    assert "Artist #EXTINF:999,Evil - Track" in text
+    assert text.count("#EXTINF:") == 1
+
+
+def test_safe_output_refuses_source_file(tmp_path: Path) -> None:
+    source = tmp_path / "track.mp3"
+    source.write_bytes(b"keep me")
+    try:
+        cli._safe_output(source, {source.resolve()})
+    except ValueError as exc:
+        assert "Refusing to overwrite" in str(exc)
+    else:
+        raise AssertionError("expected ValueError")
+    assert source.read_bytes() == b"keep me"
