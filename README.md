@@ -86,6 +86,8 @@ pytest --cov=djdeck --cov-report=term-missing
 ruff check .
 ```
 
+The real metadata tests generate temporary WAV and AIFF fixtures from 0.1 seconds of silent PCM, then write synthetic ID3 tags with Mutagen. They require no audio downloads or external encoder; the scanner must leave the fixture bytes unchanged.
+
 GitHub Actions runs the test suite and lint checks on Ubuntu, Windows, and macOS with Python 3.10, 3.11, and 3.12. CI enforces a minimum 75% branch-aware coverage threshold.
 
 ## Contributing
