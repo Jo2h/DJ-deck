@@ -7,6 +7,8 @@ import csv
 import hashlib
 import json
 import os
+import re
+import stat
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -67,7 +69,7 @@ def inspect_file(path: Path, root: Path) -> dict[str, str]:
         missing = [name for name in ("title", "artist") if not row[name]]
         row["missing_fields"] = ",".join(missing)
         row["status"] = "needs_review" if missing else "ok"
-    except Exception:
+    except Exception:  # noqa: BLE001
         # A corrupt or unsupported file should not abort an entire library scan.
         row["status"] = "unreadable"
         row["missing_fields"] = "metadata"
@@ -154,6 +156,8 @@ def write_m3u(rows: list[dict[str, str]], destination: Path, music_root: Path) -
             relative = Path(os.path.relpath(source, playlist_dir)).as_posix()
         except ValueError:
             relative = source.as_posix()
+        if relative.startswith("#"):
+            relative = "./" + relative  # Keep a filename from becoming a playlist comment.
         duration_text = row.get("duration_seconds", "")
         try:
             duration = int(float(duration_text)) if duration_text else -1
@@ -165,6 +169,93 @@ def write_m3u(rows: list[dict[str, str]], destination: Path, music_root: Path) -
         ) or source.stem
         lines.extend((f"#EXTINF:{duration},{label}", relative))
     destination.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _reserved_windows_name(part: str) -> bool:
+    if hasattr(os.path, "isreserved"):  # Python 3.13+
+        return os.path.isreserved(part)
+    return part.endswith((" ", ".")) or Path(part).is_reserved() or any(c in part for c in '<>"|?*')
+
+
+def _playlist_track(entry: str, playlist_dir: Path, root: Path) -> tuple[str, str]:
+    """Check a local path without opening audio or following links from the playlist."""
+    path = Path(entry)
+    if (
+        entry.replace("\\", "/").startswith("//")
+        or entry.endswith(("/", "\\"))
+        or (path.anchor and not path.is_absolute())
+        or ":" in entry[len(path.drive):]
+        or ("\\" in entry and os.name != "nt")
+        or any(ord(char) < 32 for char in entry)
+    ):
+        raise ValueError("expected a local audio path")
+
+    # Exports can start with ../ when the playlist lives beside the library.
+    # Normalize lexically before making any filesystem queries about an entry.
+    candidate = Path(os.path.normpath(playlist_dir / path))
+    if not candidate.is_relative_to(root):
+        raise ValueError("path outside music root")
+    relative = candidate.relative_to(root)
+    if relative.suffix.lower() not in SUPPORTED_EXTENSIONS:
+        raise ValueError("unsupported audio file extension")
+    if os.name == "nt" and any(_reserved_windows_name(part) for part in relative.parts):
+        raise ValueError("reserved Windows filename")
+
+    current = root
+    for part in relative.parts:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            return relative.as_posix(), "missing"
+        # Junctions are reparse points on Windows, including on Python 3.10/3.11.
+        if stat.S_ISLNK(info.st_mode) or (
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError("links and reparse points are not allowed")
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("expected a regular audio file")
+    return relative.as_posix(), "ok"
+
+
+def read_m3u(playlist: Path, music_root: Path) -> list[dict[str, str]]:
+    """Import playlist order, labels and durations into a root-relative inventory."""
+    root = music_root.expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"Not a directory: {music_root}")
+    playlist = playlist.expanduser()
+    if playlist.suffix.lower() not in {".m3u", ".m3u8"} or not playlist.is_file():
+        raise ValueError(f"Expected an M3U or M3U8 file: {playlist}")
+    playlist_dir = playlist.parent.resolve()
+    rows = []
+    duration = label = ""
+    metadata_line = None
+    with playlist.open(encoding="utf-8-sig") as lines:
+        for number, raw in enumerate(lines, 1):
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith("#EXTINF"):
+                if metadata_line is not None:
+                    raise ValueError(f"Line {metadata_line}: #EXTINF without a track")
+                match = re.fullmatch(r"#EXTINF:(-1|[0-9]+(?:\.[0-9]+)?),(.*)", line)
+                if not match:
+                    raise ValueError(f"Line {number}: malformed #EXTINF")
+                duration, label = match.groups()
+                metadata_line = number
+            elif not line.startswith("#"):
+                try:
+                    path, status = _playlist_track(line, playlist_dir, root)
+                except (ValueError, OSError) as exc:
+                    raise ValueError(f"Line {number}: {exc}") from exc
+                rows.append({
+                    "path": path, "status": status, "duration_seconds": duration, "label": label,
+                })
+                duration = label = ""
+                metadata_line = None
+    if metadata_line is not None:
+        raise ValueError(f"Line {metadata_line}: #EXTINF without a track")
+    return rows
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -182,7 +273,19 @@ def main(argv: list[str] | None = None) -> int:
         "--duplicates", action="store_true",
         help="Find byte-identical files with SHA-256 (reads full files; no changes made)",
     )
+    playlist = subparsers.add_parser("import-m3u", help="Read a local playlist as JSON.")
+    playlist.add_argument("playlist", type=Path, help="UTF-8 M3U or M3U8 file")
+    playlist.add_argument("--music-root", type=Path, required=True, help="Allowed music folder")
     args = parser.parse_args(argv)
+
+    if args.command == "import-m3u":
+        try:
+            rows = read_m3u(args.playlist, args.music_root)
+        except (OSError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        print(json.dumps(rows, indent=2))
+        return 1 if any(row["status"] == "missing" for row in rows) else 0
 
     try:
         rows = scan_folder(args.folder)

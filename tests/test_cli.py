@@ -1,4 +1,8 @@
+import json
+import os
 from pathlib import Path
+
+import pytest
 
 from djdeck import cli
 
@@ -111,9 +115,146 @@ def test_m3u_export_sanitizes_newlines_and_invalid_duration(tmp_path: Path) -> N
              "duration_seconds": "not-a-number"}]
     cli.write_m3u(rows, playlist, music)
     text = playlist.read_text(encoding="utf-8")
-    assert "Artist #EXTINF:999,Evil - Track" in text
-    assert text.count("#EXTINF:") == 1
-    assert "#EXTINF:-1," in text
+    assert text.splitlines() == [
+        "#EXTM3U", "#EXTINF:-1,Artist #EXTINF:999,Evil - Track", "music/track.mp3",
+    ]
+
+
+def test_m3u_round_trip(tmp_path: Path) -> None:
+    music = tmp_path / "music"
+    music.mkdir()
+    (music / "café.mp3").write_bytes(b"first")
+    (music / "live.flac").write_bytes(b"second")
+    playlist = tmp_path / "sets" / "set.m3u8"
+    first = {"path": "café.mp3", "artist": "DJ", "title": "Mix, 1", "duration_seconds": "42.8"}
+    cli.write_m3u([first, {"path": "live.flac"}, first], playlist, music)
+
+    expected = {
+        "path": "café.mp3", "status": "ok", "duration_seconds": "42", "label": "DJ - Mix, 1",
+    }
+    assert cli.read_m3u(playlist, music) == [
+        expected,
+        {"path": "live.flac", "status": "ok", "duration_seconds": "-1", "label": "live"},
+        expected,
+    ]
+
+
+def test_m3u_round_trip_filename_starting_with_hash(tmp_path: Path) -> None:
+    (tmp_path / "#1.mp3").write_bytes(b"track")
+    playlist = tmp_path / "set.m3u"
+    cli.write_m3u([{"path": "#1.mp3"}], playlist, tmp_path)
+    assert cli.read_m3u(playlist, tmp_path)[0]["path"] == "#1.mp3"
+
+
+def test_import_m3u_utf8_comments_and_missing_track(tmp_path: Path, capsys) -> None:
+    music = tmp_path / "music"
+    music.mkdir()
+    track = music / "雪.FLAC"
+    track.write_bytes(b"untouched")
+    playlist = tmp_path / "set.M3U"
+    playlist.write_text(
+        "#EXTM3U\n\n#EXTINF:1.5,雪, live\n# comment\nmusic/雪.FLAC\nmusic/lost.mp3\n",
+        encoding="utf-8-sig",
+    )
+    result = cli.main(["import-m3u", str(playlist), "--music-root", str(music)])
+    assert result == 1
+    assert json.loads(capsys.readouterr().out) == [
+        {"path": "雪.FLAC", "status": "ok", "duration_seconds": "1.5", "label": "雪, live"},
+        {"path": "lost.mp3", "status": "missing", "duration_seconds": "", "label": ""},
+    ]
+    assert track.read_bytes() == b"untouched"
+
+
+def test_import_m3u_only_opens_playlist(tmp_path: Path, monkeypatch, capsys) -> None:
+    track = tmp_path / "track.mp3"
+    track.write_bytes(b"music")
+    playlist = tmp_path / "set.m3u8"
+    playlist.write_text(track.resolve().as_posix(), encoding="utf-8")
+    original_open = Path.open
+
+    def guarded_open(path, mode="r", **kwargs):
+        assert path == playlist and mode == "r"
+        return original_open(path, mode, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guarded_open)
+    assert cli.main(["import-m3u", str(playlist), "--music-root", str(tmp_path)]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["path"] == "track.mp3"
+
+
+@pytest.mark.parametrize("entry", [
+    "#EXTINF:abc,Title", "#EXTINF:12", "#EXTINF:-1,Orphan",
+    "#EXTINF:2,First\n#EXTINF:3,Second\ntrack.mp3", "bad\x00name.mp3",
+    "https://example.invalid/song.mp3", "//server/share/song.mp3", "notes.txt",
+])
+def test_import_m3u_rejects_malformed_entry_without_partial_output(
+    tmp_path: Path, capsys, entry: str,
+) -> None:
+    playlist = tmp_path / "set.m3u"
+    playlist.write_text(f"track.mp3\n{entry}\n", encoding="utf-8")
+    assert cli.main(["import-m3u", str(playlist), "--music-root", str(tmp_path)]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Line 2:" in captured.err
+
+
+def test_import_m3u_rejects_invalid_utf8_and_missing_root(tmp_path: Path, capsys) -> None:
+    playlist = tmp_path / "set.m3u8"
+    args = ["import-m3u", str(playlist), "--music-root"]
+    assert cli.main([*args, str(tmp_path)]) == 2
+    assert "Expected an M3U" in capsys.readouterr().err
+    playlist.write_bytes(b"\xff.mp3\n")
+    assert cli.main([*args, str(tmp_path)]) == 2
+    assert "utf-8" in capsys.readouterr().err
+    assert cli.main([*args, str(tmp_path / "missing")]) == 2
+    assert "Not a directory" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows device names")
+def test_import_m3u_rejects_windows_devices(tmp_path: Path) -> None:
+    playlist = tmp_path / "set.m3u"
+    playlist.write_text("NUL.mp3\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="reserved Windows filename"):
+        cli.read_m3u(playlist, tmp_path)
+
+
+def test_import_m3u_rejects_directory_named_like_audio(tmp_path: Path) -> None:
+    (tmp_path / "folder.mp3").mkdir()
+    playlist = tmp_path / "set.m3u"
+    playlist.write_text("folder.mp3\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="regular audio file"):
+        cli.read_m3u(playlist, tmp_path)
+
+
+def test_import_m3u_rejects_outside_paths_before_lookup(tmp_path: Path, monkeypatch) -> None:
+    music = tmp_path / "music"
+    music.mkdir()
+    playlist = music / "set.m3u"
+    outside = tmp_path / "music-copy" / "outside.mp3"
+    original_stat = Path.stat
+
+    def guarded_stat(path, **kwargs):
+        assert path not in {outside, outside.parent}
+        return original_stat(path, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", guarded_stat)
+    for entry in ("../music-copy/outside.mp3", outside.as_posix()):
+        playlist.write_text(entry, encoding="utf-8")
+        with pytest.raises(ValueError, match="Line 1: path outside music root"):
+            cli.read_m3u(playlist, music)
+
+
+def test_import_m3u_rejects_linked_directory(tmp_path: Path) -> None:
+    music = tmp_path / "music"
+    music.mkdir()
+    link = music / "linked"
+    try:
+        link.symlink_to(tmp_path, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("cannot create symbolic links on this system")
+    playlist = music / "set.m3u"
+    playlist.write_text("linked/outside.mp3\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Line 1: links"):
+        cli.read_m3u(playlist, music)
 
 
 def test_safe_output_refuses_source_file(tmp_path: Path) -> None:
