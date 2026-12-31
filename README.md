@@ -16,7 +16,7 @@ DJ Deck starts with a practical problem: DJs often inherit large folders of audi
 - Reads metadata available in file tags: title, artist, album, genre, BPM, musical key, and duration.
 - Flags files missing title/artist tags or files whose metadata cannot be read.
 - Exports UTF-8 CSV and JSON reports.
-- Exports an M3U playlist with relative paths.
+- Exports relative-path M3U playlists and imports M3U/M3U8 playlists as JSON inventories.
 - Optionally finds byte-identical duplicates using SHA-256.
 - Never edits, moves, renames, downloads, or deletes audio files.
 - Skips symbolic links while scanning to avoid unintentionally traversing linked locations.
@@ -63,6 +63,33 @@ djdeck scan "/path/to/music" --csv library.csv --json library.json --m3u setlist
 ```
 
 Duplicate detection reads file contents to calculate SHA-256 hashes. It compares exact bytes, not acoustic similarity: differently encoded copies will not be grouped.
+
+### Import a playlist
+
+```bash
+djdeck scan music --m3u sets/friday.m3u8
+djdeck import-m3u sets/friday.m3u8 --music-root music
+```
+
+The second command prints a JSON array in playlist order, including repeated tracks.
+For example, `../music/live.flac` in this playlist becomes `live.flac` in the inventory.
+The importer checks file presence without opening audio files or writing to the library.
+An `ok` status says the file exists, without assessing its audio or tags.
+
+- Use UTF-8 `.m3u` or `.m3u8` files, with or without a byte-order mark. Blank lines and
+  `#` comments are ignored. Prefix a filename starting with `#` with `./`.
+- An optional `#EXTINF:seconds,label` applies to the next track. Seconds can be a
+  nonnegative number or `-1` for unknown duration. The full label, including commas,
+  stays intact. Without this line, `duration_seconds` and `label` are empty strings.
+- Relative paths start at the playlist directory. After normalizing `.` and `..`, every
+  track must be under the required `--music-root`. Local absolute paths are allowed
+  within that root. Use forward slashes for portability. Windows also accepts backslashes.
+  URLs, UNC paths, links, Windows reparse points and unsupported audio extensions are rejected.
+
+Exit code `0` means all tracks were found. Code `1` returns the full inventory with
+`status` set to `missing` for absent tracks. Code `2` reports an input error on stderr
+and emits no inventory. Invalid paths and malformed or unpaired `#EXTINF` lines include
+the playlist line number.
 
 ## Metadata and analysis: an important distinction
 
