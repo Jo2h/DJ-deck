@@ -115,9 +115,13 @@ def test_m3u_export_sanitizes_newlines_and_invalid_duration(tmp_path: Path) -> N
              "duration_seconds": "not-a-number"}]
     cli.write_m3u(rows, playlist, music)
     text = playlist.read_text(encoding="utf-8")
+    assert "Artist #EXTINF:999,Evil - Track" in text
     assert text.splitlines() == [
-        "#EXTM3U", "#EXTINF:-1,Artist #EXTINF:999,Evil - Track", "music/track.mp3",
+        "#EXTM3U",
+        "#EXTINF:-1,Artist #EXTINF:999,Evil - Track",
+        "music/track.mp3",
     ]
+    assert "#EXTINF:-1," in text
 
 
 def test_m3u_round_trip(tmp_path: Path) -> None:
@@ -298,3 +302,62 @@ def test_main_refuses_output_that_would_overwrite_audio(tmp_path: Path, monkeypa
     assert result == 2
     assert source.read_bytes() == b"preserve this audio"
     assert "Refusing to overwrite" in capsys.readouterr().err
+
+
+
+def test_inspect_file_reads_existing_metadata_and_duration(tmp_path: Path, monkeypatch) -> None:
+    audio_file = tmp_path / "tagged.mp3"
+    audio_file.write_bytes(b"audio")
+
+    class Info:
+        length = 98.765
+
+    class Audio:
+        def __init__(self) -> None:
+            self.tags = {"title": ["Track"], "artist": ["Artist"], "album": ["Album"],
+                         "genre": ["Goa"], "bpm": ["138"], "initialkey": ["Am"]}
+            self.info = Info()
+
+    monkeypatch.setattr(cli, "MutagenFile", lambda *args, **kwargs: Audio())
+    row = cli.inspect_file(audio_file, tmp_path)
+    assert row["status"] == "ok"
+    assert row["title"] == "Track"
+    assert row["artist"] == "Artist"
+    assert row["duration_seconds"] == "98.77"
+    assert row["bpm"] == "138"
+    assert row["key"] == "Am"
+
+
+def test_inspect_file_handles_metadata_exception(tmp_path: Path, monkeypatch) -> None:
+    audio_file = tmp_path / "broken.mp3"
+    audio_file.write_bytes(b"audio")
+
+    def fail(*args, **kwargs):
+        raise OSError("bad metadata")
+
+    monkeypatch.setattr(cli, "MutagenFile", fail)
+    row = cli.inspect_file(audio_file, tmp_path)
+    assert row["status"] == "unreadable"
+    assert row["missing_fields"] == "metadata"
+
+
+def test_main_prints_preview_when_no_exports_requested(tmp_path: Path, monkeypatch, capsys) -> None:
+    music = tmp_path / "music"
+    music.mkdir()
+    (music / "song.mp3").write_bytes(b"audio")
+    monkeypatch.setattr(cli, "MutagenFile", lambda *args, **kwargs: None)
+    result = cli.main(["scan", str(music)])
+    output = capsys.readouterr().out
+    assert result == 0
+    assert '"path": "song.mp3"' in output
+
+
+def test_main_reports_duplicate_groups(tmp_path: Path, monkeypatch, capsys) -> None:
+    music = tmp_path / "music"
+    music.mkdir()
+    (music / "one.mp3").write_bytes(b"same")
+    (music / "two.mp3").write_bytes(b"same")
+    monkeypatch.setattr(cli, "MutagenFile", lambda *args, **kwargs: None)
+    result = cli.main(["scan", str(music), "--duplicates"])
+    assert result == 0
+    assert "Duplicate groups (byte-identical): 1" in capsys.readouterr().out
